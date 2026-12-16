@@ -265,6 +265,8 @@ pub(crate) fn prepare_tools_for_provider(
         gen_ai.usage.output_tokens = tracing::field::Empty,
         gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
         gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
+        gen_ai.system_instructions = tracing::field::Empty,
+        gen_ai.tool.definitions = tracing::field::Empty,
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
     )
@@ -298,6 +300,16 @@ pub(crate) async fn stream_response_from_provider(
     gen_ai_telemetry::record_request_params(&span, &model_config);
     let capture_message_content = gen_ai_telemetry::capture_message_content();
     if capture_message_content {
+        // callers apply prepare_tools_for_provider first, so with toolshim the tools are
+        // already in the system prompt and `tools` is empty
+        if !system_prompt.is_empty() {
+            let system_instructions = gen_ai_telemetry::system_instructions_json(system_prompt);
+            span.record("gen_ai.system_instructions", system_instructions.as_str());
+        }
+        if !tools.is_empty() {
+            let tool_definitions = gen_ai_telemetry::tool_definitions_json(tools);
+            span.record("gen_ai.tool.definitions", tool_definitions.as_str());
+        }
         let input_messages =
             gen_ai_telemetry::input_messages_json(messages_for_provider.messages());
         span.record("gen_ai.input.messages", input_messages.as_str());
@@ -585,6 +597,11 @@ mod tests {
         let capture = SpanFieldCapture::new("stream_response_from_provider");
         let _subscriber = capture.clone().set_default();
         let messages = vec![Message::user().with_text("Say hello")];
+        let tools = [Tool::new(
+            "test_tool",
+            "a test tool",
+            object!({ "type": "object" }),
+        )];
 
         let mut stream = stream_response_from_provider(
             Arc::new(GenAiTracingProvider),
@@ -592,7 +609,7 @@ mod tests {
             "test-session",
             "system",
             &messages,
-            &[],
+            &tools,
             &[],
         )
         .await
@@ -614,6 +631,25 @@ mod tests {
         assert_eq!(fields["gen_ai.usage.cache_read.input_tokens"], 3);
         assert_eq!(fields["gen_ai.usage.cache_creation.input_tokens"], 2);
 
+        let system: Value =
+            serde_json::from_str(fields["gen_ai.system_instructions"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            system,
+            serde_json::json!([{"type": "text", "content": "system"}])
+        );
+
+        let tool_definitions: Value =
+            serde_json::from_str(fields["gen_ai.tool.definitions"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            tool_definitions,
+            serde_json::json!([{
+                "type": "function",
+                "name": "test_tool",
+                "description": "a test tool",
+                "parameters": { "type": "object" },
+            }])
+        );
+
         let input: Value =
             serde_json::from_str(fields["gen_ai.input.messages"].as_str().unwrap()).unwrap();
         assert_eq!(input[0]["parts"][0]["content"], "Say hello");
@@ -622,6 +658,38 @@ mod tests {
             serde_json::from_str(fields["gen_ai.output.messages"].as_str().unwrap()).unwrap();
         assert_eq!(output[0]["finish_reason"], "stop");
         assert_eq!(output[0]["parts"][0]["content"], "hello world");
+    }
+
+    #[tokio::test]
+    async fn toolshim_span_records_tools_in_system_instructions() {
+        use goose_test_support::otel::clear_otel_env;
+
+        let _env = clear_otel_env(&[(gen_ai_telemetry::CAPTURE_MESSAGE_CONTENT_ENV, "true")]);
+        let capture = SpanFieldCapture::new("stream_response_from_provider");
+        let _subscriber = capture.clone().set_default();
+        let model_config = ModelConfig::new("requested-model").with_toolshim(true);
+        let tool = Tool::new("test_tool", "a test tool", object!({ "type": "object" }));
+        let (tools, toolshim_tools, system_prompt) =
+            prepare_tools_for_provider(vec![tool], "system".to_string(), &model_config);
+
+        let _stream = stream_response_from_provider(
+            Arc::new(GenAiTracingProvider),
+            model_config,
+            "test-session",
+            &system_prompt,
+            &[Message::user().with_text("Say hello")],
+            &tools,
+            &toolshim_tools,
+        )
+        .await
+        .unwrap();
+
+        let fields = capture.fields();
+        assert!(!fields.contains_key("gen_ai.tool.definitions"));
+        let system: Value =
+            serde_json::from_str(fields["gen_ai.system_instructions"].as_str().unwrap()).unwrap();
+        assert_eq!(system[0]["content"], system_prompt);
+        assert!(system_prompt.contains("test_tool"));
     }
 
     #[tokio::test]
