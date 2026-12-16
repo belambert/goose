@@ -2,7 +2,7 @@ use crate::conversation::message::{Message, MessageContent, ToolResult};
 use crate::session::Session;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
 use oi_kit_providers::model::ModelConfig;
-use rmcp::model::{CallToolRequestParams, CallToolResult, Role};
+use rmcp::model::{CallToolRequestParams, CallToolResult, Role, Tool};
 use serde_json::{json, Value};
 use tracing::Span;
 
@@ -15,6 +15,27 @@ pub(super) fn capture_message_content() -> bool {
 
 pub(super) fn input_messages_json(messages: &[Message]) -> String {
     Value::Array(messages.iter().map(message_json).collect()).to_string()
+}
+
+pub(super) fn system_instructions_json(system_prompt: &str) -> String {
+    json!([{"type": "text", "content": system_prompt}]).to_string()
+}
+
+pub(super) fn tool_definitions_json(tools: &[Tool]) -> String {
+    Value::Array(
+        tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 pub(super) fn simple_input_json(text: &str) -> String {
